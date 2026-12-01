@@ -13,12 +13,42 @@
 
 ## Источники
 
-| Источник | Что даёт |
-|---|---|
-| [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | Уязвимости, которые уже эксплуатируют |
-| [NVD](https://nvd.nist.gov/) | CVE, CVSS, вендор, продукт, ссылки на патчи |
+| Источник | Адрес | Что даёт | Формат |
+|---|---|---|---|
+| **БДУ ФСТЭК** | bdu.fstec.ru/files/documents/vulxml.zip | Русская база, статус устранения, российское ПО | XML в ZIP |
+| **NVD** | services.nvd.nist.gov/rest/json/cves/2.0 | CVE, CVSS, CPE, ссылки | JSON API |
+| **CISA KEV** | cisa.gov/.../known_exploited_vulnerabilities.json | Эксплуатируется прямо сейчас | JSON |
+| **MSRC** | api.msrc.microsoft.com/sug/v2.0 | Windows, Office, патчи вторника | JSON API |
+| **Ubuntu USN** | ubuntu.com/security/notices.json | Пакеты Ubuntu | JSON API |
+| **Red Hat** | access.redhat.com/hydra/rest/securitydata/cve.json | RHEL, RHSA, пакеты | JSON API |
+| **Alpine** | secdb.alpinelinux.org | Исправленные версии пакетов | JSON |
+| **GitHub Advisories** | api.github.com/advisories | Open-source зависимости | JSON API |
+| **nginx** | nginx.org/en/security_advisories.html | Веб-сервер | HTML |
+| **PostgreSQL** | postgresql.org/support/security/ | СУБД | HTML |
+| **Apache HTTPD** | httpd.apache.org/security/vulnerabilities_24.html | Веб-сервер | HTML |
+| **CISA ICS** | cisa.gov/cybersecurity-advisories/all.xml | Промышленные системы | RSS |
+| **Kaspersky ICS CERT** | ics-cert.kaspersky.com/feed/ | АСУ ТП | RSS |
+| **CERT-EU** | cert.europa.eu/publications/security-advisories-rss | Бюллетени ЕС | RSS |
 
-Планируется: БДУ ФСТЭК, MSRC, Ubuntu USN, ядро Linux, 1С, cert.gov.ru.
+Включаются списком `sources` в `config.json`.
+
+### Что не удалось подключить
+
+| Источник | Причина |
+|---|---|
+| 1С ИТС (its.1c.ru) | требует подписки ИТС и входа. Уязвимости 1С приходят через БДУ ФСТЭК |
+| cert.gov.ru (НКЦКИ) | сайт на Bitrix без RSS/API, все известные пути отдают 404 |
+| БДУ АСУ ТП | JSON-интерфейс требует токен, публичные пути отдают 404 |
+| kernel.org | защита от ботов, 403. Ядро Linux покрывается через NVD (CPE) и БДУ |
+| Mozilla, Chrome | Cloudflare блокирует серверные IP |
+
+### Особенность БДУ и TLS
+
+fstec.ru использует российский корневой CA (Минцифры), которого нет в стандартном
+наборе доверенных. Бот сначала пытается проверить сертификат по официальному
+корню с `gu-st.ru`, и если цепочка не сходится — качает без проверки TLS,
+записывая предупреждение в лог. Системное хранилище доверенных сертификатов
+не меняется.
 
 ## Каналы
 

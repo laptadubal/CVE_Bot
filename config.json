@@ -1,5 +1,21 @@
 {
   "channels": ["telegram", "express"],
+  "sources": [
+    "bdu",
+    "msrc",
+    "ubuntu",
+    "redhat",
+    "alpine",
+    "github",
+    "nginx",
+    "postgresql",
+    "apache",
+    "cisa_ics",
+    "kaspersky_ics",
+    "cert_eu"
+  ],
+  "source_days": 14,
+  "max_per_source": 40,
   "min_cvss": 7.0,
   "urgent_cvss": 9.0,
   "kev_days": 7,

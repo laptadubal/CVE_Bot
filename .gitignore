@@ -13,3 +13,10 @@ data/
 # Скачанные материалы для разбора (не коммитим)
 docs/
 pybotx-src/
+
+# Рабочие скрипты проверки источников
+test_*.py
+*_probe.py
+bdu_inspect*.py
+ca_test.py
+stats.py

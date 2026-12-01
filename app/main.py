@@ -9,7 +9,7 @@ import argparse
 import logging
 import os
 
-from . import enrich, express, filters, render, sources, store, telegram
+from . import enrich, express, feeds, filters, render, sources, store, telegram
 from .config import ROOT, load_config, load_env
 
 log = logging.getLogger("digest")
@@ -57,6 +57,30 @@ def main():
     c = store.conn()
     hours = cfg["urgent_lookback_hours"] if args.urgent else cfg["nvd_lookback_hours"]
     found = sources.fetch_kev(cfg["kev_days"]) + sources.fetch_nvd(hours, cfg["min_cvss"], api_key)
+    # Дополнительные источники: у каждого свой период, поэтому передаём days
+    found += feeds.collect_all(cfg.get("sources") or [], days=cfg.get("source_days", 14))
+
+    # Общий порог по CVSS: записи без оценки (бюллетени CERT) оставляем,
+    # иначе из выдачи пропадут оперативные предупреждения без балла.
+    threshold = cfg["urgent_cvss"] if args.urgent else cfg["min_cvss"]
+    before = len(found)
+    found = [it for it in found if it.get("cvss") is None or it["cvss"] >= threshold]
+    log.info("по порогу CVSS>=%s: %d из %d", threshold, len(found), before)
+
+    # Лимит на источник: у бюллетеней без CVSS порог не срабатывает,
+    # поэтому иначе один источник может забить всю очередь.
+    per_source = cfg.get("max_per_source", 40)
+    grouped = {}
+    for it in found:
+        grouped.setdefault(it.get("source", "?"), []).append(it)
+    capped = []
+    for src, items in grouped.items():
+        items.sort(key=lambda x: x.get("published") or "", reverse=True)
+        if len(items) > per_source:
+            log.info("источник %s: %d записей, берём %d свежих", src, len(items), per_source)
+        capped += items[:per_source]
+    found = capped
+
     found = filters.apply_filters(found, cfg.get("software_include") or [], cfg.get("software_exclude") or [])
     store.upsert(c, found)
     log.info("новых записей в выборке: %d", len(found))
