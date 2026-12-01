@@ -1,4 +1,5 @@
 {
+  "channels": ["telegram", "express"],
   "min_cvss": 7.0,
   "urgent_cvss": 9.0,
   "kev_days": 7,

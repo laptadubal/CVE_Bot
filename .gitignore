@@ -9,3 +9,7 @@ __pycache__/
 *.tgz
 .venv/
 data/
+
+# Скачанные материалы для разбора (не коммитим)
+docs/
+pybotx-src/

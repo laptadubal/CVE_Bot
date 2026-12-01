@@ -1,6 +1,7 @@
 """Коллекторы источников: CISA KEV и NVD (CVE с CVSS)."""
 import datetime as dt
 import logging
+import re
 import time
 
 import requests
@@ -56,27 +57,103 @@ def _cvss(metrics):
 
 
 def _product_from_cpe(configurations):
-    """Вендор и продукт из CPE. Иногда CPE нет или продукт обезличен."""
+    """Вендор и продукт из CPE. Иногда CPE нет, продукт обезличен или вместо имени UUID."""
     for cfg in configurations or []:
         for node in cfg.get("nodes", []):
             for m in node.get("cpeMatch", []):
                 p = m.get("criteria", "").split(":")
-                if len(p) > 4 and p[4] not in ("*", "-", "", "cve"):
-                    return p[3].replace("_", " "), p[4].replace("_", " ")
+                if len(p) <= 4:
+                    continue
+                vendor, product = p[3].replace("_", " "), p[4].replace("_", " ")
+                if vendor in ("*", "-", "") or _UUID_RE.match(vendor):
+                    vendor = ""
+                if product in ("*", "-", "", "cve") or _UUID_RE.match(product):
+                    product = ""
+                if vendor or product:
+                    return vendor, product
     return "", ""
 
 
-def _guess_from_description(desc):
-    """Запасной вариант: первое предложение описания обычно называет продукт."""
+# Домены агрегаторов и CERT: они публикуют чужие CVE, а не свои продукты
+_AGGREGATORS = {
+    "vuldb.com", "mitre.org", "nvd.nist.gov", "cve.org", "github.com",
+    "patchstack.com", "wordfence.com", "huntr.dev", "wpscan.com", "cvedetails.com",
+    "jpcert.or.jp", "cert.org", "fluidattacks.com", "talosintelligence.com",
+    "rapid7.com", "zscaler.com", "qualys.com", "tenable.com", "wiz.io",
+    "snyk.io", "mend.io", "checkmarx.com", "packetstormsecurity.com",
+    "openwall.com", "seclists.org", "exploit-db.com", "zerodayinitiative.com",
+}
+
+# В CPE иногда попадает UUID вместо имени вендора — для фильтра это мусор
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+# Продукт обычно назван в первом предложении описания одной из этих формул.
+# Завершением служит конец строки, запятая, точка или служебное слово.
+_END = r"(?:\s+up to|\s+before|\s+allows|\s+could|\s+that|,|\.|$)"
+_VERBS = r"(?:identified|detected|found|discovered|determined|disclosed|reported)"
+_PRODUCT_PATTERNS = [
+    # Самое точное — «... in <Продукт> versions ...»: сначала отсекаем лишние слова
+    re.compile(r"(?:^|\s)in ([A-Z][^,.]{2,60}?) versions? ", re.I),
+    re.compile(r"vulnerability (?:was |has been )?" + _VERBS + r" in (.+?)" + _END, re.I),
+    re.compile(r"(?:issue|flaw|weakness|problem) (?:was |has been )?" + _VERBS + r" in (.+?)" + _END, re.I),
+    re.compile(r"vulnerability (?:exists |was found )?in (.+?)" + _END, re.I),
+    re.compile(r"in the (.+?) (?:module|component|function|file|plugin|handler)", re.I),
+    re.compile(r"(.+?) versions? [\w.]+ (?:through|to)", re.I),
+    re.compile(r"(.+?) versions? (?:prior to|before|from|through|up to)", re.I),
+    re.compile(r"(.+?) (?:contains|is vulnerable to|are vulnerable to)", re.I),
+    re.compile(r"^In (.+?) (?:devices|appliances|products)", re.I),
+]
+
+# Особые случаи, где продукт очевиден из формулировки
+_SPECIAL = [
+    (re.compile(r"^In the Linux kernel", re.I), ("", "Linux kernel")),
+    (re.compile(r"^In WordPress", re.I), ("WordPress", "")),
+]
+
+# Плагины и темы WordPress называют продукт в начале предложения
+_WP_RE = re.compile(r"^The (.+?) (?:plugin|theme) for WordPress", re.I)
+
+# Мусорные «продукты», которые ничего не значат для фильтрации
+_PRODUCT_STOPWORDS = {"unknown", "some unknown processing", "the", "a", "an", "this", "it"}
+
+
+def _vendor_from_source(src_id):
+    """Вендор из домена источника: huawei.com -> Huawei. Агрегаторы пропускаем."""
+    if not src_id or src_id.lower() in _AGGREGATORS:
+        return ""
+    label = src_id.split(".")[0].lower()
+    if label in ("cve", "nvd", "www", "cna", "security", "cert") or _UUID_RE.match(label):
+        return ""
+    return label.capitalize()
+
+
+def _guess_from_description(desc, src_id=""):
+    """Запасной вариант, когда CPE ещё нет (NVD не разметил запись).
+
+    Продукт берём из текста описания, вендора — из домена источника.
+    Точность ниже, чем у CPE, но для фильтрации этого достаточно.
+    """
     if not desc:
-        return "", ""
-    head = desc.split(".")[0]
-    for prefix in ("A vulnerability in ", "A vulnerability exists in ",
-                   "An issue was discovered in ", "In the Linux kernel"):
-        if head.startswith(prefix):
-            name = head[len(prefix):].strip()
-            return "", name[:60]
-    return "", ""
+        return _vendor_from_source(src_id), ""
+    for rx, pair in _SPECIAL:
+        if rx.search(desc):
+            return pair
+    m = _WP_RE.match(desc)
+    if m:
+        return "WordPress", m.group(1).strip()[:60]
+    # Ищем по всему описанию: обрезание по первой точке ломает совпадения,
+    # когда название продукта стоит перед самой точкой.
+    text = desc[:300]
+    for rx in _PRODUCT_PATTERNS:
+        m = rx.search(text)
+        if not m:
+            continue
+        name = m.group(1).strip(" .,:;\"'")
+        name = re.sub(r"^(?:the|a|an)\s+", "", name, flags=re.I)
+        if len(name) < 2 or name.lower() in _PRODUCT_STOPWORDS:
+            continue
+        return _vendor_from_source(src_id), name[:60]
+    return _vendor_from_source(src_id), ""
 
 
 def fetch_nvd(hours, min_cvss, api_key=None):
@@ -107,12 +184,13 @@ def fetch_nvd(hours, min_cvss, api_key=None):
             if score is None or score < min_cvss:
                 continue
             desc = next((d["value"] for d in c.get("descriptions", []) if d.get("lang") == "en"), "")
-            vendor, product = _product_from_cpe(c.get("configurations"))
-            if not vendor and not product:
-                vendor, product = _guess_from_description(desc)
-            refs = [x["url"] for x in c.get("references", [])][:3]
             # sourceIdentifier выглядит как "cve@mitre.org" или "linux@kernel.org"
             src_id = (c.get("sourceIdentifier") or "").split("@")[-1]
+            vendor, product = _product_from_cpe(c.get("configurations"))
+            if not vendor and not product:
+                # CPE ещё нет — вытаскиваем продукт из описания, вендора из домена
+                vendor, product = _guess_from_description(desc, src_id)
+            refs = [x["url"] for x in c.get("references", [])][:3]
             out.append({
                 "id": cve_id,
                 "source": "NVD",

@@ -3,16 +3,43 @@
 Запуск:
   python -m app.main            # плановый дайджест (раз в 3 часа, по cron/systemd)
   python -m app.main --urgent   # срочный режим (раз в час): KEV и CVSS >= urgent_cvss
-  python -m app.main --dry-run  # без отправки в Telegram
+  python -m app.main --dry-run  # без отправки в мессенджеры
 """
 import argparse
 import logging
 import os
 
-from . import enrich, filters, render, sources, store, telegram
+from . import enrich, express, filters, render, sources, store, telegram
 from .config import ROOT, load_config, load_env
 
 log = logging.getLogger("digest")
+
+
+def _deliver(card, it, img, channels):
+    """Разослать новость во все включённые каналы. Падение одного не мешает другим."""
+    errors = []
+    if "telegram" in channels:
+        try:
+            telegram.send_card(os.environ["TELEGRAM_CHAT_ID"], card, img)
+        except Exception as e:
+            log.warning("Telegram: карточка не ушла (%s), отправляю текстом", str(e)[:120])
+            try:
+                telegram.send_text(
+                    os.environ["TELEGRAM_CHAT_ID"],
+                    f"{card.get('headline', it['id'])}\nCVE: {it['id']}\n"
+                    f"Софт: {card.get('software', 'не указано')}\n"
+                    f"Риск: {card.get('risk', 'не указано')}\n"
+                    f"Исправление: {card.get('fix', 'не указано')}\n\n"
+                    + "\n".join(card.get("links", [])[:3]),
+                )
+            except Exception as e2:
+                errors.append(f"telegram: {e2}")
+    if "express" in channels:
+        try:
+            express.send_card(card)
+        except Exception as e:
+            errors.append(f"express: {e}")
+    return errors
 
 
 def main():
@@ -25,6 +52,7 @@ def main():
     load_env()
     cfg = load_config()
     api_key = os.environ.get("NVD_API_KEY")
+    channels = [ch for ch in cfg.get("channels", ["telegram"]) if ch == "telegram" or os.environ.get("EXPRESS_BOT_ID")]
 
     c = store.conn()
     hours = cfg["urgent_lookback_hours"] if args.urgent else cfg["nvd_lookback_hours"]
@@ -34,7 +62,7 @@ def main():
     log.info("новых записей в выборке: %d", len(found))
 
     items = store.pending(c, args.urgent, cfg["urgent_cvss"], cfg["max_items_per_run"])
-    log.info("к отправке: %d", len(items))
+    log.info("к отправке: %d в каналы: %s", len(items), ", ".join(channels))
 
     for it in items:
         card = enrich.enrich(
@@ -47,19 +75,11 @@ def main():
         if args.dry_run:
             log.info("dry-run: %s -> %s", it["id"], img)
             continue
-        try:
-            telegram.send_card(os.environ["TELEGRAM_CHAT_ID"], card, img)
-        except Exception as e:
-            # Картинка не прошла — новость всё равно должна уйти текстом
-            log.warning("карточка не ушла (%s), отправляю текстом", str(e)[:120])
-            telegram.send_text(
-                os.environ["TELEGRAM_CHAT_ID"],
-                f"{card.get('headline', it['id'])}\nCVE: {it['id']}\n"
-                f"Софт: {card.get('software', 'не указано')}\n"
-                f"Риск: {card.get('risk', 'не указано')}\n"
-                f"Исправление: {card.get('fix', 'не указано')}\n\n"
-                + "\n".join(card.get("links", [])[:3]),
-            )
+        errors = _deliver(card, it, img, channels)
+        if errors:
+            # Не отмечаем отправленным, чтобы новость ушла при следующем прогоне
+            log.error("%s: ошибки доставки: %s", it["id"], "; ".join(errors)[:300])
+            continue
         store.mark_sent(c, it["id"])
         log.info("отправлено: %s", it["id"])
 
