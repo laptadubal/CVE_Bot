@@ -25,7 +25,7 @@
 | **Alpine** | secdb.alpinelinux.org | Исправленные версии пакетов | JSON |
 | **GitHub Advisories** | api.github.com/advisories | Open-source зависимости | JSON API |
 | **GitHub по репозиториям** | api.github.com/repos/{repo}/security-advisories | Harbor, Docker, PHP, Grafana, MODX и др. | JSON API |
-| **GitLab** | about.gitlab.com/security-releases.xml | Патч-релизы GitLab | RSS |
+| **GitLab** | about.gitlab.com/security-releases.xml | CVE из патч-релизов, номера извлекаются из тела ленты | RSS |
 | **nginx** | nginx.org/en/security_advisories.html | Веб-сервер | HTML |
 | **PostgreSQL** | postgresql.org/support/security/ | СУБД | HTML |
 | **Apache HTTPD** | httpd.apache.org/security/vulnerabilities_24.html | Веб-сервер | HTML |

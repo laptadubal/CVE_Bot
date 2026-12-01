@@ -665,9 +665,61 @@ def enrich_epss(items):
     return items
 
 
-def fetch_gitlab():
-    """GitLab: лента security-релизов (патчи безопасности)."""
-    return _rss("https://about.gitlab.com/security-releases.xml", "GitLab")
+def _xml_root(url):
+    """Скачать XML, вычистив недопустимые символы и «голые» амперсанды."""
+    raw = _get(url).decode("utf-8", "replace")
+    raw = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", raw)
+    raw = re.sub(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-f]+);)", "&amp;", raw)
+    return ET.fromstring(raw)
+
+
+def fetch_gitlab(limit=25):
+    """GitLab: CVE из ленты security-релизов.
+
+    Лента отдаёт релизы целиком, но внутри описания лежат номера CVE.
+    Извлекаем их, чтобы новость была про уязвимость, а не про факт релиза.
+    """
+    ns = {"atom": "http://www.w3.org/2005/Atom"}
+    try:
+        root = _xml_root("https://about.gitlab.com/security-releases.xml")
+    except Exception as e:
+        log.warning("GitLab: %s", str(e)[:100])
+        return []
+
+    out = []
+    for e in root.findall(".//atom:entry", ns)[:limit]:
+        title_el = e.find("atom:title", ns)
+        title = _strip_tags(title_el.text) if title_el is not None and title_el.text else ""
+        link_el = e.find("atom:link", ns)
+        link = link_el.get("href") if link_el is not None else ""
+        date_el = e.find("atom:updated", ns)
+        date = (date_el.text or "")[:10] if date_el is not None else ""
+        blob = ET.tostring(e, encoding="unicode")
+        cves = sorted(set(re.findall(r"CVE-\d{4}-\d{4,7}", blob)))
+        if not cves:
+            # релиз без номеров CVE — оставляем как бюллетень
+            out.append(_item(
+                id="", source="GitLab", title=title[:120],
+                vendor="GitLab", product="GitLab", published=date,
+                description=title[:400],
+                fix="Обновиться до версии из релиза",
+                links=[link] if link else ["https://about.gitlab.com/releases/"],
+                source_org="gitlab.com",
+            ))
+            continue
+        for c in cves:
+            out.append(_item(
+                id=c, source="GitLab",
+                title=f"{c} — {title}"[:120],
+                vendor="GitLab", product="GitLab", published=date,
+                description=f"{title}. Подробности в описании релиза GitLab."[:600],
+                fix="Обновиться до версии из патч-релиза",
+                links=[link] if link else [f"https://gitlab.com/advisories"],
+                source_org="gitlab.com",
+            ))
+    log.info("GitLab: %d записей, CVE: %d", len(out),
+             sum(1 for i in out if str(i["id"]).startswith("CVE-")))
+    return out
 
 
 def fetch_github_repos(repos=None, limit=30):
