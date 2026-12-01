@@ -57,8 +57,21 @@ def main():
     c = store.conn()
     hours = cfg["urgent_lookback_hours"] if args.urgent else cfg["nvd_lookback_hours"]
     found = sources.fetch_kev(cfg["kev_days"]) + sources.fetch_nvd(hours, cfg["min_cvss"], api_key)
-    # Дополнительные источники: у каждого свой период, поэтому передаём days
-    found += feeds.collect_all(cfg.get("sources") or [], days=cfg.get("source_days", 14))
+    # Дополнительные источники: у каждого свой период, поэтому передаём days.
+    # БДУ АСУ ТП обновляется редко, ей нужно широкое окно.
+    src_days = cfg.get("source_days", 14)
+    asutp_days = cfg.get("asutp_days", 400)
+    bdu_days = cfg.get("bdu_days", src_days)
+    for name in (cfg.get("sources") or []):
+        kwargs = {"days": src_days, "repos": cfg.get("github_repos") or []}
+        if name == "bdu_asutp":
+            kwargs["days"] = asutp_days
+        elif name == "bdu":
+            kwargs["days"] = bdu_days
+        try:
+            found += feeds.collect_all([name], **kwargs)
+        except Exception as e:
+            log.warning("источник %s не сработал: %s", name, str(e)[:140])
 
     # Общий порог по CVSS: записи без оценки (бюллетени CERT) оставляем,
     # иначе из выдачи пропадут оперативные предупреждения без балла.
@@ -82,6 +95,8 @@ def main():
     found = capped
 
     found = filters.apply_filters(found, cfg.get("software_include") or [], cfg.get("software_exclude") or [])
+    # EPSS: вероятность эксплуатации в ближайшие 30 дней, помогает с приоритетами
+    found = feeds.enrich_epss(found)
     store.upsert(c, found)
     log.info("новых записей в выборке: %d", len(found))
 

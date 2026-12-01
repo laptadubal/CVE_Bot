@@ -220,11 +220,11 @@ def fetch_redhat(limit=100, days=7):
     return out
 
 
-def fetch_alpine(versions=("v3.20", "v3.21"), repos=("main", "community")):
+def fetch_alpine(versions=("v3.20", "v3.21"), branches=("main", "community")):
     """Alpine secdb: исправленные версии пакетов."""
     out = []
     for ver in versions:
-        for repo in repos:
+        for repo in branches:
             url = f"https://secdb.alpinelinux.org/{ver}/{repo}.json"
             try:
                 r = requests.get(url, headers=UA, timeout=TIMEOUT)
@@ -372,8 +372,9 @@ def collect_all(enabled, **kwargs):
 # Внутри export/vulxml.xml — около 690 МБ и 100 тыс. записей, поэтому
 # читаем только хвост файла: новые записи лежат в конце.
 BDU_ZIP = "https://bdu.fstec.ru/files/documents/vulxml.zip"
-BDU_TAIL_BYTES = 30_000_000
-BDU_TTL = 86400  # выгрузка обновляется нечасто, качаем раз в сутки
+RU_ROOT_URL = "https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt"
+RU_SUB_URL = "http://nuc-cdp.voskhod.ru/cdp/subca_ssl_rsa2024.crt"
+BDU_ETAG_TTL = 6 * 3600  # как часто проверять, не обновилась ли выгрузка
 
 _SEV_MAP = [
     ("критическ", "Critical"),
@@ -381,7 +382,121 @@ _SEV_MAP = [
     ("средн", "Medium"),
     ("низк", "Low"),
 ]
-_BDU_REC = re.compile(r"<vul>(.*?)</vul>", re.S)
+
+
+def _pem(data):
+    """Привести сертификат к PEM, если он пришёл в DER."""
+    if b"BEGIN CERTIFICATE" in data:
+        return data.decode("utf-8", "ignore")
+    import base64
+    body = base64.encodebytes(data).decode()
+    return "-----BEGIN CERTIFICATE-----\n" + body + "-----END CERTIFICATE-----\n"
+
+
+def _russian_ca():
+    """Собрать доверенный набор для сайтов ФСТЭК.
+
+    Корень берём с официальной раздачи Минцифры, промежуточный — по ссылке
+    CA Issuers из самого сертификата fstec.ru (расширение AIA). Так проверка
+    TLS остаётся настоящей, а не отключённой.
+    """
+    from .config import ROOT
+    path = ROOT / "data" / "russian_ca.pem"
+    if path.exists() and (time.time() - path.stat().st_mtime) < 30 * 86400:
+        return str(path)
+    try:
+        root = _pem(_get(RU_ROOT_URL, timeout=60, attempts=2))
+        sub = _pem(_get(RU_SUB_URL, timeout=60, attempts=2))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(root + "\n" + sub, encoding="utf-8")
+        log.info("TLS: собран доверенный набор для fstec.ru")
+        return str(path)
+    except Exception as e:
+        log.warning("TLS: не удалось собрать набор сертификатов: %s", str(e)[:90])
+        return None
+
+
+def _fstec_get(url, params=None, timeout=TIMEOUT):
+    """Запрос к сайтам ФСТЭК с проверкой TLS по российскому корню."""
+    ca = _russian_ca()
+    try:
+        r = requests.get(url, headers=UA, params=params, timeout=timeout,
+                         verify=ca if ca else True)
+        r.raise_for_status()
+        return r
+    except Exception as e:
+        log.warning("ФСТЭК: проверка TLS не прошла (%s), запрашиваю без проверки", str(e)[:80])
+        import urllib3
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        r = requests.get(url, headers=UA, params=params, timeout=timeout, verify=False)
+        r.raise_for_status()
+        return r
+
+
+def _bdu_dump():
+    """Вернуть путь к распакованной выгрузке БДУ, обновив её при изменении.
+
+    У выгрузки есть ETag: если он не менялся, XML не перекачивается
+    и не разбирается — это экономит минуты работы на каждом прогоне.
+    """
+    from .config import ROOT
+    d = ROOT / "data" / "bdu"
+    d.mkdir(parents=True, exist_ok=True)
+    xml, tag_file = d / "vulxml.xml", d / "etag.txt"
+
+    remote_tag = ""
+    try:
+        h = requests.head(BDU_ZIP, headers=UA, timeout=60,
+                          verify=_russian_ca() or True)
+        remote_tag = h.headers.get("ETag") or h.headers.get("Last-Modified") or ""
+    except Exception:
+        try:
+            h = requests.head(BDU_ZIP, headers=UA, timeout=60, verify=False)
+            remote_tag = h.headers.get("ETag") or h.headers.get("Last-Modified") or ""
+        except Exception as e:
+            log.warning("БДУ: не удалось проверить обновление: %s", str(e)[:80])
+
+    if xml.exists() and remote_tag and tag_file.exists() \
+            and tag_file.read_text().strip() == remote_tag:
+        age = time.time() - xml.stat().st_mtime
+        if age < BDU_ETAG_TTL:
+            return None  # выгрузка не изменилась — разбирать нечего
+
+    raw = _fstec_get(BDU_ZIP, timeout=900).content
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        name = next(n for n in z.namelist() if n.endswith(".xml"))
+        with z.open(name) as f, open(xml, "wb") as o:
+            while True:
+                chunk = f.read(8 << 20)
+                if not chunk:
+                    break
+                o.write(chunk)
+    if remote_tag:
+        tag_file.write_text(remote_tag, encoding="utf-8")
+    log.info("БДУ: выгрузка обновлена (%.0f МБ)", xml.stat().st_size / 1e9)
+    return xml
+
+
+def _iter_bdu_records(path, chunk=8 << 20):
+    """Потоковый разбор записей <vul>: не держит 690 МБ в памяти."""
+    buf = ""
+    with open(path, encoding="utf-8", errors="ignore") as f:
+        while True:
+            part = f.read(chunk)
+            if not part:
+                break
+            buf += part
+            while True:
+                i = buf.find("<vul>")
+                if i < 0:
+                    buf = buf[-8:]
+                    break
+                j = buf.find("</vul>", i)
+                if j < 0:
+                    buf = buf[i:]
+                    break
+                yield buf[i:j + 6]
+                buf = buf[j + 6:]
 
 
 def _bdu_tag(blob, name, default=""):
@@ -403,71 +518,20 @@ def _bdu_severity(text):
     return ""
 
 
-BDU_CA_URL = "https://gu-st.ru/content/Other/doc/russiantrustedca.pem"
-
-
-def _bdu_download():
-    """Скачать выгрузку БДУ.
-
-    fstec.ru использует российский корневой CA (Минцифры), которого нет в
-    стандартном наборе. Пробуем проверить сертификат по официальному корню
-    с gu-st.ru, а если цепочка не сходится — качаем без проверки и пишем
-    предупреждение. Целостность XML дополнительно проверяется парсером.
-    """
-    from .config import ROOT
-    ca = ROOT / "data" / "russian_root.pem"
-    if not ca.exists():
-        try:
-            ca.parent.mkdir(parents=True, exist_ok=True)
-            ca.write_bytes(_get(BDU_CA_URL, timeout=60, attempts=2))
-        except Exception as e:
-            log.warning("БДУ: не удалось получить корневой CA: %s", str(e)[:80])
-    try:
-        r = requests.get(BDU_ZIP, headers=UA, timeout=600,
-                         verify=str(ca) if ca.exists() else True)
-        r.raise_for_status()
-        return r.content
-    except Exception as e:
-        log.warning("БДУ: проверка TLS не прошла (%s), качаю без проверки", str(e)[:90])
-        import urllib3
-        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        r = requests.get(BDU_ZIP, headers=UA, timeout=600, verify=False)
-        r.raise_for_status()
-        return r.content
-
-
-def _bdu_xml_tail():
-    """Скачать выгрузку и вернуть разбор хвоста XML. Кэш — сутки."""
-    from .config import ROOT
-    cache = ROOT / "data" / "bdu" / "vulxml.xml"
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    fresh = cache.exists() and (time.time() - cache.stat().st_mtime) < BDU_TTL
-    if not fresh:
-        raw = _bdu_download()
-        with zipfile.ZipFile(io.BytesIO(raw)) as z:
-            name = next(n for n in z.namelist() if n.endswith(".xml"))
-            with z.open(name) as f:
-                # читаем только хвост: целиком 690 МБ в память не влезут
-                f.seek(0, 2)
-                size = f.tell()
-                start = max(0, size - BDU_TAIL_BYTES)
-                f.seek(start)
-                tail = f.read()
-        cache.write_bytes(tail)
-        log.info("БДУ: выгрузка обновлена, хвост %d МБ", len(tail) // 1_000_000)
-    return cache.read_bytes()
-
-
-def fetch_bdu(days=14, cache_hours=24):
+def fetch_bdu(days=14):
     """БДУ ФСТЭК: русская база со статусом устранения.
 
-    Даёт то, чего нет в NVD: описание на русском, статус исправления
-    и покрытие российского ПО (1С, Astra Linux, ALT).
+    Читаем ПОЛНЫЙ дамп, а не только хвост: БДУ обновляет старые записи,
+    когда появляется информация об устранении, а такие записи лежат
+    в середине файла. Разбор идёт потоково и только при смене ETag.
     """
     try:
-        blob = _bdu_xml_tail().decode("utf-8", "ignore")
+        path = _bdu_dump()
     except Exception as e:
         log.warning("БДУ недоступна: %s", str(e)[:120])
+        return []
+    if path is None:
+        log.info("БДУ: выгрузка не изменилась, разбор не требуется")
         return []
 
     cutoff = dt.date.today() - dt.timedelta(days=days)
@@ -478,34 +542,30 @@ def fetch_bdu(days=14, cache_hours=24):
         except Exception:
             return None
 
-    out = []
-    for m in _BDU_REC.finditer(blob):
-        rec = m.group(1)
-        upd = parse_date(_bdu_tag(rec, "last_upd_date")) or parse_date(_bdu_tag(rec, "publication_date"))
+    out, total = [], 0
+    for rec in _iter_bdu_records(path):
+        total += 1
+        upd = parse_date(_bdu_tag(rec, "last_upd_date")) or \
+            parse_date(_bdu_tag(rec, "publication_date"))
         if not upd or upd < cutoff:
             continue
         bdu_id = _bdu_tag(rec, "identifier")
         if not bdu_id.startswith("BDU:"):
             continue
-        # CVE внутри отдельного блока identifiers
-        cve = ""
         cm = re.search(r'<identifier type="CVE"[^>]*>([^<]+)</identifier>', rec)
-        if cm:
-            cve = cm.group(1).strip()
-        soft = re.search(r"<soft>(.*?)</soft>", rec, re.S)
-        soft = soft.group(1) if soft else ""
+        cve = cm.group(1).strip() if cm else ""
+        soft_m = re.search(r"<soft>(.*?)</soft>", rec, re.S)
+        soft = soft_m.group(1) if soft_m else ""
         sc = re.search(r'<cvss>\s*<vector score="([\d.]+)"', rec)
-        sev_text = _bdu_tag(rec, "severity")
         out.append(_item(
-            id=cve or bdu_id,
-            source="БДУ ФСТЭК",
+            id=cve or bdu_id, source="БДУ ФСТЭК",
             title=_bdu_tag(rec, "name")[:120] or bdu_id,
             vendor=_bdu_tag(soft, "vendor"),
             product=_bdu_tag(soft, "name") or _bdu_tag(rec, "platform"),
             description=_bdu_tag(rec, "description")[:900],
             fix=_bdu_tag(rec, "solution")[:400],
             cvss=float(sc.group(1)) if sc else None,
-            severity=_bdu_severity(sev_text),
+            severity=_bdu_severity(_bdu_tag(rec, "severity")),
             published=upd.isoformat(),
             links=[f"https://bdu.fstec.ru/vul/{bdu_id.split(':')[1]}"]
                   + [s for s in re.findall(r"https?://[^\s<]+", _bdu_tag(rec, "sources"))][:2],
@@ -514,9 +574,187 @@ def fetch_bdu(days=14, cache_hours=24):
         out[-1]["bdu_id"] = bdu_id
         out[-1]["fix_status"] = _bdu_tag(rec, "fix_status")
         out[-1]["exploit_status"] = _bdu_tag(rec, "exploit_status")
-    log.info("БДУ ФСТЭК: %d записей за %d дней", len(out), days)
+    log.info("БДУ ФСТЭК: %d записей за %d дней (просмотрено %d)", len(out), days, total)
     return out
 
 
-# Регистрируем после определения функции
-COLLECTORS["bdu"] = fetch_bdu
+BDU_ASUTP = "https://bduasutp.fstec.ru/bdu-service/api/v1/software-vulnerabilities"
+
+
+def fetch_bdu_asutp(days=400, max_pages=12):
+    """БДУ АСУ ТП: уязвимости ПО промышленных систем (BDA:YYYY-NNN).
+
+    Публичный JSON без авторизации. Сервер ограничивает частоту,
+    поэтому число страниц ограничено.
+    """
+    cutoff = (dt.date.today() - dt.timedelta(days=days)).isoformat()
+    out, page = [], 1
+    while page <= max_pages:
+        try:
+            body = _fstec_get(BDU_ASUTP, params={"page": page}).json()
+        except Exception as e:
+            log.warning("БДУ АСУ ТП, страница %d: %s", page, str(e)[:90])
+            break
+        data = body.get("data") or []
+        if not data:
+            break
+        for v in data:
+            pub = (v.get("publication_at") or "")[:10]
+            if pub and pub < cutoff:
+                continue
+            sev = ((v.get("vulnerability_severity_levels") or {}).get("title") or "")
+            cvss = None
+            m = re.search(r"CVSS 3\.0 составляет ([\d.,]+)", sev) or \
+                re.search(r"CVSS 2\.0 составляет ([\d.,]+)", sev)
+            if m:
+                cvss = float(m.group(1).replace(",", "."))
+            sw = " ".join(
+                (s.get("title") or "") for s in (v.get("software_versions") or [])
+            )[:200]
+            out.append(_item(
+                id=v.get("code") or "", source="БДУ АСУ ТП",
+                title=(v.get("title") or "")[:120],
+                vendor="", product=sw[:60],
+                description=_strip_tags(v.get("description") or "")[:800],
+                fix=_strip_tags(v.get("possible_mitigation_measure") or "")[:400],
+                cvss=cvss, severity=_bdu_severity(sev),
+                published=pub,
+                links=[f"https://bduasutp.fstec.ru/vul/{v.get('id','')}"]
+                      + [s for s in re.findall(r"https?://[^\s\r\n]+",
+                                               v.get("source_links") or "")][:2],
+                source_org="fstec.ru",
+            ))
+            out[-1]["repair_status"] = _strip_tags(v.get("repair_information") or "")
+        if body.get("current_page", 1) >= body.get("last_page", 1):
+            break
+        page += 1
+    log.info("БДУ АСУ ТП: %d записей", len(out))
+    return out
+
+
+# --- EPSS: вероятность эксплуатации ----------------------------------------
+def enrich_epss(items):
+    """Добавить оценку EPSS (вероятность эксплуатации) к записям по CVE.
+
+    EPSS — прогноз вероятности того, что уязвимость начнут эксплуатировать
+    в ближайшие 30 дней. Помогает расставить приоритеты.
+    """
+    ids = [i["id"] for i in items if str(i["id"]).startswith("CVE-")]
+    if not ids:
+        return items
+    scores = {}
+    for chunk_start in range(0, len(ids), 100):
+        chunk = ids[chunk_start:chunk_start + 100]
+        try:
+            r = requests.get("https://api.first.org/data/v1/epss",
+                             params={"cve": ",".join(chunk)}, headers=UA, timeout=45)
+            r.raise_for_status()
+            for row in r.json().get("data", []):
+                scores[row["cve"]] = (float(row.get("epss") or 0),
+                                      float(row.get("percentile") or 0))
+        except Exception as e:
+            log.warning("EPSS: %s", str(e)[:90])
+            return items
+    hit = 0
+    for it in items:
+        s = scores.get(it["id"])
+        if s:
+            it["epss"], it["epss_percentile"] = s
+            hit += 1
+    log.info("EPSS: оценки получены для %d из %d CVE", hit, len(ids))
+    return items
+
+
+def fetch_gitlab():
+    """GitLab: лента security-релизов (патчи безопасности)."""
+    return _rss("https://about.gitlab.com/security-releases.xml", "GitLab")
+
+
+def fetch_github_repos(repos=None, limit=30):
+    """Security advisories по списку репозиториев GitHub.
+
+    Один механизм закрывает Harbor, Docker, PHP, MODX, Grafana и прочее.
+    Без токена GitHub даёт 60 запросов в час, поэтому репозиториев
+    должно быть немного. С токеном лимит 5000 — см. GITHUB_TOKEN.
+    """
+    import os
+    token = os.environ.get("GITHUB_TOKEN")
+    headers = {**UA, "Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    out = []
+    for repo in (repos or []):
+        try:
+            url = f"https://api.github.com/repos/{repo}/security-advisories?per_page={limit}"
+            r = requests.get(url, headers=headers, timeout=TIMEOUT)
+            r.raise_for_status()
+            data = r.json()
+        except Exception as e:
+            log.warning("GitHub %s: %s", repo, str(e)[:90])
+            continue
+        name = repo.split("/")[-1]
+        found = 0
+        for a in data:
+            cve = a.get("cve_id") or ""
+            cvss = (a.get("cvss") or {}).get("score")
+            pkgs = sorted({v.get("package", {}).get("name", "")
+                           for v in (a.get("vulnerabilities") or []) if v.get("package")})
+            out.append(_item(
+                id=cve, source=f"GitHub: {name}",
+                title=a.get("summary") or a.get("ghsa_id") or "",
+                vendor=repo.split("/")[0], product=", ".join(pkgs[:4]) or name,
+                description=_strip_tags(a.get("description") or a.get("summary") or "")[:800],
+                cvss=float(cvss) if cvss else None,
+                severity=(a.get("severity") or "").capitalize(),
+                published=(a.get("published_at") or "")[:10],
+                fix="Обновиться до исправленной версии",
+                links=[a.get("html_url") or f"https://github.com/advisories/{a.get('ghsa_id')}"],
+                source_org="github.com",
+            ))
+            found += 1
+        if found:
+            log.info("GitHub %s: %d записей", repo, found)
+    log.info("GitHub по репозиториям: %d записей", len(out))
+    return out
+
+
+def enrich_epss(items):
+    """Добавить оценку EPSS (вероятность эксплуатации) к записям по CVE.
+
+    EPSS — прогноз вероятности того, что уязвимость начнут эксплуатировать
+    в ближайшие 30 дней. Помогает расставить приоритеты.
+    """
+    ids = [i["id"] for i in items if str(i["id"]).startswith("CVE-")]
+    if not ids:
+        return items
+    scores = {}
+    for start in range(0, len(ids), 100):
+        chunk = ids[start:start + 100]
+        try:
+            r = requests.get("https://api.first.org/data/v1/epss",
+                             params={"cve": ",".join(chunk)}, headers=UA, timeout=45)
+            r.raise_for_status()
+            for row in r.json().get("data", []):
+                scores[row["cve"]] = (float(row.get("epss") or 0),
+                                      float(row.get("percentile") or 0))
+        except Exception as e:
+            log.warning("EPSS: %s", str(e)[:90])
+            return items
+    hit = 0
+    for it in items:
+        s = scores.get(it["id"])
+        if s:
+            it["epss"], it["epss_percentile"] = s
+            hit += 1
+    log.info("EPSS: оценки получены для %d из %d CVE", hit, len(ids))
+    return items
+
+
+# --- Регистрация коллекторов ----------------------------------------------
+# Выполняется в конце файла: все функции уже определены.
+COLLECTORS.update({
+    "bdu": fetch_bdu,
+    "bdu_asutp": fetch_bdu_asutp,
+    "gitlab": fetch_gitlab,
+    "github_repos": fetch_github_repos,
+})

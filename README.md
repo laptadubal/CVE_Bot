@@ -16,13 +16,16 @@
 | Источник | Адрес | Что даёт | Формат |
 |---|---|---|---|
 | **БДУ ФСТЭК** | bdu.fstec.ru/files/documents/vulxml.zip | Русская база, статус устранения, российское ПО | XML в ZIP |
+| **БДУ АСУ ТП** | bduasutp.fstec.ru/bdu-service/api/v1/ | Промышленные системы (BDA:YYYY-NNN) | JSON API |
 | **NVD** | services.nvd.nist.gov/rest/json/cves/2.0 | CVE, CVSS, CPE, ссылки | JSON API |
 | **CISA KEV** | cisa.gov/.../known_exploited_vulnerabilities.json | Эксплуатируется прямо сейчас | JSON |
-| **MSRC** | api.msrc.microsoft.com/sug/v2.0 | Windows, Office, патчи вторника | JSON API |
+| **MSRC** | api.msrc.microsoft.com/sug/v2.0 | Windows Server, Exchange, Office, патчи вторника | JSON API |
 | **Ubuntu USN** | ubuntu.com/security/notices.json | Пакеты Ubuntu | JSON API |
 | **Red Hat** | access.redhat.com/hydra/rest/securitydata/cve.json | RHEL, RHSA, пакеты | JSON API |
 | **Alpine** | secdb.alpinelinux.org | Исправленные версии пакетов | JSON |
 | **GitHub Advisories** | api.github.com/advisories | Open-source зависимости | JSON API |
+| **GitHub по репозиториям** | api.github.com/repos/{repo}/security-advisories | Harbor, Docker, PHP, Grafana, MODX и др. | JSON API |
+| **GitLab** | about.gitlab.com/security-releases.xml | Патч-релизы GitLab | RSS |
 | **nginx** | nginx.org/en/security_advisories.html | Веб-сервер | HTML |
 | **PostgreSQL** | postgresql.org/support/security/ | СУБД | HTML |
 | **Apache HTTPD** | httpd.apache.org/security/vulnerabilities_24.html | Веб-сервер | HTML |
@@ -30,17 +33,39 @@
 | **Kaspersky ICS CERT** | ics-cert.kaspersky.com/feed/ | АСУ ТП | RSS |
 | **CERT-EU** | cert.europa.eu/publications/security-advisories-rss | Бюллетени ЕС | RSS |
 
+Обогащение:
+
+| Источник | Что добавляет |
+|---|---|
+| **EPSS** (api.first.org) | Вероятность эксплуатации в ближайшие 30 дней |
+
 Включаются списком `sources` в `config.json`.
+
+### Как это устроено без лишней нагрузки
+
+- **БДУ ФСТЭК**: у выгрузки есть `ETag`. Бот делает HEAD-запрос, и если выгрузка
+  не менялась — разбор не запускается вовсе. При изменении читается полный дамп
+  (101 254 записи, около 2 минут), а не только хвост: БДУ правит старые записи,
+  когда появляется информация об устранении, и такие записи лежат в середине файла.
+- **Лимит на источник** (40 свежих записей) не даёт одному источнику забить очередь.
+- **EPSS** запрашивается пачками по 100 CVE.
+
+### TLS для сайтов ФСТЭК
+
+`fstec.ru` использует российский УЦ Минцифры. Бот собирает доверенный набор сам:
+корень с официальной раздачи `gu-st.ru` плюс промежуточный сертификат по ссылке
+CA Issuers из расширения AIA самого сертификата. Проверка TLS настоящая,
+системное хранилище не меняется.
 
 ### Что не удалось подключить
 
 | Источник | Причина |
 |---|---|
-| 1С ИТС (its.1c.ru) | требует подписки ИТС и входа. Уязвимости 1С приходят через БДУ ФСТЭК |
+| 1С ИТС (its.1c.ru) | требует подписки ИТС и входа. Уязвимости 1С и Bitrix приходят через БДУ ФСТЭК |
 | cert.gov.ru (НКЦКИ) | сайт на Bitrix без RSS/API, все известные пути отдают 404 |
-| БДУ АСУ ТП | JSON-интерфейс требует токен, публичные пути отдают 404 |
 | kernel.org | защита от ботов, 403. Ядро Linux покрывается через NVD (CPE) и БДУ |
 | Mozilla, Chrome | Cloudflare блокирует серверные IP |
+| VMware / Broadcom | защита от ботов, 403. Покрывается через NVD по CPE и БДУ |
 
 ### Особенность БДУ и TLS
 

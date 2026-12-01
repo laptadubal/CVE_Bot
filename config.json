@@ -1,18 +1,34 @@
 {
-  "channels": ["telegram", "express"],
+  "channels": [
+    "telegram",
+    "express"
+  ],
   "sources": [
     "bdu",
+    "bdu_asutp",
     "msrc",
     "ubuntu",
     "redhat",
     "alpine",
     "github",
+    "github_repos",
+    "gitlab",
     "nginx",
     "postgresql",
     "apache",
     "cisa_ics",
     "kaspersky_ics",
     "cert_eu"
+  ],
+  "github_repos": [
+    "goharbor/harbor",
+    "moby/moby",
+    "docker/compose",
+    "php/php-src",
+    "modxcms/revolution",
+    "grafana/grafana",
+    "apache/httpd",
+    "kubernetes/kubernetes"
   ],
   "source_days": 14,
   "max_per_source": 40,
@@ -27,5 +43,7 @@
     "mitel",
     "danfoss",
     "ak-sm"
-  ]
+  ],
+  "asutp_days": 400,
+  "bdu_days": 14
 }
