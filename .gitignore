@@ -1,0 +1,11 @@
+# Secrets: never commit
+.env
+keys/
+*.key
+*.db
+__pycache__/
+
+# Archives and local venv
+*.tgz
+.venv/
+data/

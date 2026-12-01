@@ -1,0 +1,67 @@
+"""Точка входа: сбор, обогащение, карточка, публикация.
+
+Запуск:
+  python -m app.main            # плановый дайджест (раз в 3 часа, по cron/systemd)
+  python -m app.main --urgent   # срочный режим (раз в час): KEV и CVSS >= urgent_cvss
+  python -m app.main --dry-run  # без отправки в Telegram
+"""
+import argparse
+import logging
+import os
+
+from . import enrich, render, sources, store, telegram
+from .config import ROOT, load_config, load_env
+
+log = logging.getLogger("digest")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--urgent", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    load_env()
+    cfg = load_config()
+    api_key = os.environ.get("NVD_API_KEY")
+
+    c = store.conn()
+    hours = cfg["urgent_lookback_hours"] if args.urgent else cfg["nvd_lookback_hours"]
+    found = sources.fetch_kev(cfg["kev_days"]) + sources.fetch_nvd(hours, cfg["min_cvss"], api_key)
+    store.upsert(c, found)
+    log.info("новых записей в выборке: %d", len(found))
+
+    items = store.pending(c, args.urgent, cfg["urgent_cvss"], cfg["max_items_per_run"])
+    log.info("к отправке: %d", len(items))
+
+    for it in items:
+        card = enrich.enrich(
+            it,
+            os.environ["LLM_API_BASE"],
+            os.environ["LLM_API_KEY"],
+            os.environ.get("LLM_MODEL", "gemini-2.5-flash-lite"),
+        )
+        img = render.render(card, ROOT / "data" / "cards" / f"{it['id']}.jpg")
+        if args.dry_run:
+            log.info("dry-run: %s -> %s", it["id"], img)
+            continue
+        try:
+            telegram.send_card(os.environ["TELEGRAM_CHAT_ID"], card, img)
+        except Exception as e:
+            # Картинка не прошла — новость всё равно должна уйти текстом
+            log.warning("карточка не ушла (%s), отправляю текстом", str(e)[:120])
+            telegram.send_text(
+                os.environ["TELEGRAM_CHAT_ID"],
+                f"{card.get('headline', it['id'])}\nCVE: {it['id']}\n"
+                f"Софт: {card.get('software', 'не указано')}\n"
+                f"Риск: {card.get('risk', 'не указано')}\n"
+                f"Исправление: {card.get('fix', 'не указано')}\n\n"
+                + "\n".join(card.get("links", [])[:3]),
+            )
+        store.mark_sent(c, it["id"])
+        log.info("отправлено: %s", it["id"])
+
+
+if __name__ == "__main__":
+    main()

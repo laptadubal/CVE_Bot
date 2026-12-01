@@ -1,0 +1,10 @@
+{
+  "min_cvss": 7.0,
+  "urgent_cvss": 9.0,
+  "kev_days": 7,
+  "nvd_lookback_hours": 6,
+  "urgent_lookback_hours": 2,
+  "max_items_per_run": 15,
+  "software_include": [],
+  "software_exclude": []
+}
