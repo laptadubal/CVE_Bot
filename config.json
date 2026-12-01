@@ -6,5 +6,9 @@
   "urgent_lookback_hours": 2,
   "max_items_per_run": 15,
   "software_include": [],
-  "software_exclude": []
+  "software_exclude": [
+    "mitel",
+    "danfoss",
+    "ak-sm"
+  ]
 }

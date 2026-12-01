@@ -9,7 +9,7 @@ import argparse
 import logging
 import os
 
-from . import enrich, render, sources, store, telegram
+from . import enrich, filters, render, sources, store, telegram
 from .config import ROOT, load_config, load_env
 
 log = logging.getLogger("digest")
@@ -29,6 +29,7 @@ def main():
     c = store.conn()
     hours = cfg["urgent_lookback_hours"] if args.urgent else cfg["nvd_lookback_hours"]
     found = sources.fetch_kev(cfg["kev_days"]) + sources.fetch_nvd(hours, cfg["min_cvss"], api_key)
+    found = filters.apply_filters(found, cfg.get("software_include") or [], cfg.get("software_exclude") or [])
     store.upsert(c, found)
     log.info("новых записей в выборке: %d", len(found))
 
