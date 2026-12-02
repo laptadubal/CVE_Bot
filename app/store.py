@@ -22,7 +22,38 @@ def conn():
         " id TEXT PRIMARY KEY, first_seen TEXT, sent_at TEXT,"
         " kev INTEGER DEFAULT 0, cvss REAL DEFAULT 0, payload TEXT)"
     )
+    # Учёт по каналам: если новость ушла в Telegram, но не ушла в eXpress,
+    # повторная отправка не должна дублировать её в Telegram.
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS sent_channels("
+        " item_id TEXT, channel TEXT, sent_at TEXT, message_id TEXT,"
+        " PRIMARY KEY(item_id, channel))"
+    )
     return c
+
+
+def sent_channels_for(c, item_id):
+    """В какие каналы новость уже ушла."""
+    return {r["channel"] for r in
+            c.execute("SELECT channel FROM sent_channels WHERE item_id=?", (item_id,))}
+
+
+def mark_channel(c, item_id, channel, message_id=None):
+    c.execute(
+        "INSERT OR REPLACE INTO sent_channels(item_id, channel, sent_at, message_id)"
+        " VALUES(?,?,?,?)",
+        (item_id, channel, _now(), str(message_id) if message_id else None),
+    )
+    c.commit()
+
+
+def known_cves(c):
+    """CVE, которые уже отправлены — чтобы не публиковать их повторно."""
+    out = set()
+    for r in c.execute("SELECT id FROM items WHERE sent_at IS NOT NULL"):
+        if str(r["id"]).upper().startswith("CVE-"):
+            out.add(str(r["id"]).upper())
+    return out
 
 
 def upsert(c, items):

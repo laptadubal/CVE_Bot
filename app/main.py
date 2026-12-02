@@ -9,34 +9,54 @@ import argparse
 import logging
 import os
 
-from . import enrich, express, feeds, filters, render, sources, store, telegram
+from . import dedup, enrich, express, feeds, filters, group, render, sources, store, telegram
 from .config import ROOT, load_config, load_env
 
 log = logging.getLogger("digest")
 
 
-def _deliver(card, it, img, channels):
-    """Разослать новость во все включённые каналы. Падение одного не мешает другим."""
+def _text_of(card, it):
+    return (
+        f"{card.get('headline', it['id'])}\nCVE: {it['id']}\n"
+        f"Софт: {card.get('software', 'не указано')}\n"
+        f"Риск: {card.get('risk', 'не указано')}\n"
+        f"Исправление: {card.get('fix', 'не указано')}\n\n"
+        + "\n".join(card.get("links", [])[:3])
+    )
+
+
+def _deliver_group(c, card, src, img, channels):
+    """Разослать новость о группе, ведя учёт по каналам.
+
+    Ключом учёта служит первая запись группы: если она уже ушла в канал,
+    повторять не нужно.
+    """
+    members = src.get("members") or [src.get("cve") or "?"]
+    return _deliver(c, card, {"id": members[0]}, img, channels)
+
+
+def _deliver(c, card, it, img, channels):
+    """Разослать новость, пропуская каналы, куда она уже ушла.
+
+    Если новость ушла в Telegram, но не ушла в eXpress, повторная попытка
+    не должна слать её в Telegram второй раз.
+    """
+    done = store.sent_channels_for(c, it["id"])
     errors = []
-    if "telegram" in channels:
+    if "telegram" in channels and "telegram" not in done:
         try:
-            telegram.send_card(os.environ["TELEGRAM_CHAT_ID"], card, img)
+            mid = telegram.send_card(os.environ["TELEGRAM_CHAT_ID"], card, img)
+            store.mark_channel(c, it["id"], "telegram", mid)
         except Exception as e:
             log.warning("Telegram: карточка не ушла (%s), отправляю текстом", str(e)[:120])
             try:
-                telegram.send_text(
-                    os.environ["TELEGRAM_CHAT_ID"],
-                    f"{card.get('headline', it['id'])}\nCVE: {it['id']}\n"
-                    f"Софт: {card.get('software', 'не указано')}\n"
-                    f"Риск: {card.get('risk', 'не указано')}\n"
-                    f"Исправление: {card.get('fix', 'не указано')}\n\n"
-                    + "\n".join(card.get("links", [])[:3]),
-                )
+                mid = telegram.send_text(os.environ["TELEGRAM_CHAT_ID"], _text_of(card, it))
+                store.mark_channel(c, it["id"], "telegram", mid)
             except Exception as e2:
                 errors.append(f"telegram: {e2}")
-    if "express" in channels:
+    if "express" in channels and "express" not in done:
         try:
-            express.send_card(card)
+            store.mark_channel(c, it["id"], "express", express.send_card(card))
         except Exception as e:
             errors.append(f"express: {e}")
     return errors
@@ -73,6 +93,9 @@ def main():
         except Exception as e:
             log.warning("источник %s не сработал: %s", name, str(e)[:140])
 
+    # Склейка дублей: одна уязвимость из разных источников — одна новость
+    found = dedup.collapse(found)
+
     # Общий порог по CVSS: записи без оценки (бюллетени CERT) оставляем,
     # иначе из выдачи пропадут оперативные предупреждения без балла.
     threshold = cfg["urgent_cvss"] if args.urgent else cfg["min_cvss"]
@@ -94,33 +117,45 @@ def main():
         capped += items[:per_source]
     found = capped
 
+    found = dedup.drop_known(found, store.known_cves(c))
     found = filters.apply_filters(found, cfg.get("software_include") or [], cfg.get("software_exclude") or [])
     # EPSS: вероятность эксплуатации в ближайшие 30 дней, помогает с приоритетами
     found = feeds.enrich_epss(found)
     store.upsert(c, found)
     log.info("новых записей в выборке: %d", len(found))
 
-    items = store.pending(c, args.urgent, cfg["urgent_cvss"], cfg["max_items_per_run"])
-    log.info("к отправке: %d в каналы: %s", len(items), ", ".join(channels))
+    # Группируем: несколько уязвимостей одного продукта — одна новость
+    limit = cfg["max_items_per_run"]
+    pending_items = store.pending(c, args.urgent, cfg["urgent_cvss"], limit * 5)
+    cards = group.group_items(pending_items, max_groups=limit)
+    log.info("к отправке: %d новостей (из %d записей) в каналы: %s",
+             len(cards), len(pending_items), ", ".join(channels))
 
-    for it in items:
-        card = enrich.enrich(
-            it,
+    for card in cards:
+        head = card.get("cve") or card.get("key")
+        enriched = enrich.enrich(
+            card,
             os.environ["LLM_API_BASE"],
             os.environ["LLM_API_KEY"],
             os.environ.get("LLM_MODEL", "gemini-2.5-flash-lite"),
         )
-        img = render.render(card, ROOT / "data" / "cards" / f"{it['id']}.jpg")
+        # имя файла должно быть уникальным: у разных групп бывает одна подпись
+        import hashlib as _h
+        import re as _re
+        slug = _re.sub(r"[^\w.-]+", "_", str(card.get("key") or head))[:48]
+        uniq = _h.sha1(str(card.get("members")).encode()).hexdigest()[:8]
+        img = render.render(enriched, ROOT / "data" / "cards" / f"{slug}_{uniq}.jpg")
         if args.dry_run:
-            log.info("dry-run: %s -> %s", it["id"], img)
+            log.info("dry-run: %-18s %d записей -> %s", head, card.get("count", 1), img)
             continue
-        errors = _deliver(card, it, img, channels)
+        # новость считается отправленной, если ушла во все каналы
+        errors = _deliver_group(c, enriched, card, img, channels)
         if errors:
-            # Не отмечаем отправленным, чтобы новость ушла при следующем прогоне
-            log.error("%s: ошибки доставки: %s", it["id"], "; ".join(errors)[:300])
+            log.error("%s: ошибки доставки: %s", head, "; ".join(errors)[:200])
             continue
-        store.mark_sent(c, it["id"])
-        log.info("отправлено: %s", it["id"])
+        for member in card.get("members", []):
+            store.mark_sent(c, member)
+        log.info("отправлено: %s (%d записей)", head, card.get("count", 1))
 
 
 if __name__ == "__main__":

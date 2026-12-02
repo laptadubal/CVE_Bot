@@ -81,8 +81,9 @@ def _item(**kw):
     }
     base.update(kw)
     if not base["id"]:
-        # у источников без CVE ключ — хэш ссылки
-        key = (base["links"] or [base["title"]])[0]
+        # у источников без CVE ключ — хэш ссылки, а если её нет, то заголовка
+        links = base.get("links") or []
+        key = links[0] if links else f"{base.get('source','')}|{base.get('title','')}"
         base["id"] = "ADV-" + hashlib.sha1(key.encode()).hexdigest()[:16]
     if not base["title"]:
         base["title"] = base["id"]
@@ -113,11 +114,20 @@ def _rss(url, source, limit=40):
             link = el.get("href") if el is not None else ""
         title = txt("title")
         date = txt("pubDate") or txt("updated") or txt("published")
-        out.append(_item(
-            id="", source=source, title=title[:120],
-            description=(txt("description") or txt("summary"))[:800],
-            published=date, links=[link] if link else [url],
-        ))
+        desc = (txt("description") or txt("summary"))[:800]
+        links = [link] if link else [url]
+        # Бюллетень часто описывает сразу несколько CVE. Разворачиваем его
+        # в отдельные записи, иначе та же уязвимость придёт ещё раз из NVD
+        # или БДУ под своим номером и получится дубль.
+        found = sorted({m.upper() for m in re.findall(r"CVE-\d{4}-\d{4,7}", f"{title} {desc}")})
+        if not found:
+            out.append(_item(id="", source=source, title=title[:120],
+                             description=desc, published=date, links=links))
+            continue
+        for c in found:
+            out.append(_item(id=c, source=source, title=f"{c} — {title}"[:120],
+                             description=desc, published=date, links=links,
+                             source_org=url.split("/")[2]))
     log.info("%s: %d записей", source, len(out))
     return out
 
@@ -611,8 +621,12 @@ def fetch_bdu_asutp(days=400, max_pages=12):
             sw = " ".join(
                 (s.get("title") or "") for s in (v.get("software_versions") or [])
             )[:200]
+            # в source_links часто указан CVE — тогда id совпадёт с NVD и дубля не будет
+            blob = " ".join([str(v.get("title") or ""), str(v.get("description") or ""),
+                             str(v.get("source_links") or ""), str(v.get("possible_mitigation_measure") or "")])
+            cm = re.search(r"CVE-\d{4}-\d{4,7}", blob, re.I)
             out.append(_item(
-                id=v.get("code") or "", source="БДУ АСУ ТП",
+                id=(cm.group(0).upper() if cm else v.get("code") or ""), source="БДУ АСУ ТП",
                 title=(v.get("title") or "")[:120],
                 vendor="", product=sw[:60],
                 description=_strip_tags(v.get("description") or "")[:800],

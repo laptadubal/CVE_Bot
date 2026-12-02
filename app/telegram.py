@@ -41,15 +41,27 @@ def _post(method, data, files=None, attempts=3):
     raise last
 
 
+def _cve_line(card):
+    """Строка с номерами CVE. В группе их несколько."""
+    cves = card.get("cves") or []
+    if not cves:
+        return f"<b>CVE:</b> {card.get('cve', '')}"
+    shown = ", ".join(cves[:5])
+    tail = f" и ещё {len(cves) - 5}" if len(cves) > 5 else ""
+    return f"<b>CVE:</b> {shown}{tail}"
+
+
 def send_card(chat_id, card, image_path):
     caption = (
-        f"<b>{card.get('headline', card['cve'])}</b>\n"
-        f"<b>CVE:</b> {card['cve']}"
+        f"<b>{card.get('headline', card.get('cve', ''))}</b>\n"
+        + _cve_line(card)
         + (f"  ·  <b>CVSS:</b> {card['cvss']}" if card.get("cvss") is not None else "")
         + ("  ·  <b>KEV: да</b>" if card.get("kev") else "")
+        + (f"  ·  <b>EPSS:</b> {card['epss']:.0%}" if card.get("epss") else "")
         + f"\n\n<b>Софт:</b> {card.get('software', 'не указано')}"
         + f"\n<b>Риск:</b> {card.get('risk', 'не указано')}"
         + f"\n<b>Исправление:</b> {card.get('fix', 'не указано')}"
+        + ("\n<b>Источники:</b> " + ", ".join(card.get("sources", [])[:4]) if card.get("sources") else "")
         + "\n\n" + "\n".join(card.get("links", [])[:3])
     )[:1024]
     with open(image_path, "rb") as f:

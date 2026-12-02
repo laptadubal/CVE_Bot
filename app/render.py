@@ -49,7 +49,17 @@ def render(card, out_path):
     d.rectangle([0, 0, W, 110], fill=band)
     tag = ("KEV · " if card.get("kev") else "") + (sev or "CVSS")
     score = f"CVSS {card['cvss']}" if card.get("cvss") is not None else ""
-    d.text((40, 30), f"{card['cve']}   {tag}", font=_font(44), fill=(255, 255, 255))
+    count = card.get("count") or 1
+    if count > 1:
+        left = f"{count} уязвимостей"
+    else:
+        left = str(card.get("cve") or card.get("software") or "")
+    d.text((40, 30), f"{left}   {tag}", font=_font(44), fill=(255, 255, 255))
+    # список CVE под заголовком, если их несколько
+    cves = card.get("cves") or []
+    if len(cves) > 1:
+        line = ", ".join(cves[:6]) + (f" и ещё {len(cves)-6}" if len(cves) > 6 else "")
+        d.text((40, 92), line[:96], font=_font(22), fill=(220, 225, 235))
 
     y = 130
     for line in _wrap(d, card.get("headline", ""), _font(38), W - 80, max_lines=2):
