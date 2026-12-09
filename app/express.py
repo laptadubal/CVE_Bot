@@ -11,14 +11,23 @@
 """
 import base64
 import hashlib
+import html
 import hmac
 import logging
 import os
+import re
 import time
 
 import requests
 
 log = logging.getLogger(__name__)
+
+_TAG = re.compile(r"</?[a-zA-Z][^>]*>")
+
+
+def _plain(text):
+    """eXpress не понимает HTML и показывает теги как обычный текст."""
+    return html.unescape(_TAG.sub("", text or ""))
 
 _token_cache = {"value": None, "fetched_at": 0.0}
 TOKEN_TTL = 3000  # токен переиспользуем, чтобы не дёргать сервер каждый раз
@@ -83,11 +92,11 @@ def _post(payload, attempts=3):
 
 
 def send_text(text, chat_id=None):
-    """Отправить текстовое сообщение (лимит 4096 символов)."""
+    """Отправить текстовое сообщение (лимит 4096 символов). Разметка снимается."""
     chat = chat_id or os.environ["EXPRESS_CHAT_ID"]
     return _post({
         "group_chat_id": chat,
-        "notification": {"status": "ok", "body": text[:4096]},
+        "notification": {"status": "ok", "body": _plain(text)[:4096]},
     })
 
 
