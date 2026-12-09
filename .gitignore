@@ -20,3 +20,21 @@ test_*.py
 bdu_inspect*.py
 ca_test.py
 stats.py
+
+# разовые служебные скрипты (содержали токены, в репозитории не нужны)
+check_*.sh
+tg_*.sh
+diag_*.sh
+cert_*.py
+bdu_*.py
+dup_*.py
+*_check.py
+*_test.sh
+proxy_test.sh
+egress_test.sh
+harden_tg.sh
+fix_tg.sh
+gitlab_*.py
+verify_send.py
+last_send.py
+asutp_check.py
