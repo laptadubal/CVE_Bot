@@ -1,4 +1,5 @@
 """Карточка-изображение (шаблон Pillow, без генерации картинок нейросетью)."""
+import os
 import pathlib
 
 from PIL import Image, ImageDraw, ImageFont
@@ -85,7 +86,7 @@ def render(card, out_path):
     out_path.parent.mkdir(parents=True, exist_ok=True)
     # Релей Cloudflare рвёт запросы с телом больше ~25 КБ, поэтому
     # уменьшаем разрешение и качество, пока файл не влезет в лимит.
-    limit = 22000
+    limit = int(os.environ.get("CARD_MAX_BYTES", "22000"))
     for width in (1000, 900, 800, 700, 600, 500):
         scaled = img.resize((width, int(H * width / W)), Image.LANCZOS)
         for quality in (80, 70, 60, 50, 45):

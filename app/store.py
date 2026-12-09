@@ -71,7 +71,12 @@ def upsert(c, items):
 
 
 def pending(c, urgent_only, urgent_cvss, limit):
-    rows = c.execute("SELECT * FROM items WHERE sent_at IS NULL ORDER BY first_seen").fetchall()
+    # Сначала самое важное: эксплуатируемые и высокие по CVSS,
+    # иначе свежая критичная уязвимость ждёт в очереди за старыми.
+    rows = c.execute(
+        "SELECT * FROM items WHERE sent_at IS NULL"
+        " ORDER BY kev DESC, cvss DESC, first_seen DESC"
+    ).fetchall()
     out = []
     for r in rows:
         if urgent_only and not (r["kev"] or (r["cvss"] or 0) >= urgent_cvss):
